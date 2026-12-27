@@ -1,5 +1,7 @@
 # ESP32-S3 Nightstand Wood Stove Monitor (ESPHome + LVGL)
 
+![Round ESP32 monitor reading 500° on a miniature stove stand, with a wood fire in the background](images/remote-woodstove-monitor.jpg)
+
 A sleek, bedside wood stove temperature & burn-stage monitor built with **ESPHome + LVGL** for the **Waveshare ESP32-S3-Touch-LCD-1.46** (412×412 round capacitive touch display + onboard speaker).
 
 It subscribes to **any existing wood stove temperature sensor in Home Assistant** (internal flue thermocouple, stove-top surface sensor, or catalytic probe) and lets you tune all burn zones, display scaling, and audible/visual alerts live from Home Assistant — no reflashing required.
