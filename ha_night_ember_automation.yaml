@@ -1,0 +1,75 @@
+# ==============================================================================
+# Home Assistant Automation: Auto Night Ember Mode for Wood Stove Monitor
+# ==============================================================================
+# How to use:
+#   Home Assistant -> Settings -> Automations & Scenes -> Create Automation ->
+#   Create new automation -> Top-right menu (3 dots) -> "Edit in YAML" ->
+#   Paste this file and save.
+#
+# Double-check your switch entity ID in Developer Tools -> States
+# (usually `switch.wood_stove_monitor_night_ember_mode`).
+# ==============================================================================
+
+alias: Wood Stove Monitor - Auto Night Ember Mode
+description: >-
+  Automatically enables Night Ember Mode in the evening / at bedtime and
+  switches back to Day Brightness in the morning.
+triggers:
+  # Turn Night Ember ON at sunset (or swap to a fixed bedtime like "21:30:00")
+  - trigger: sun
+    event: sunset
+    offset: "00:00:00"
+    id: night_on
+
+  # Turn Night Ember OFF at sunrise (or swap to a fixed wake time like "07:00:00")
+  - trigger: sun
+    event: sunrise
+    offset: "00:00:00"
+    id: night_off
+
+  # --- Optional: Tie to your Master Bedroom light instead / in addition ---
+  # Uncomment and replace `light.master_bedroom` with your bedroom light entity:
+  #
+  # - trigger: state
+  #   entity_id: light.master_bedroom
+  #   to: "off"
+  #   id: bedroom_dark
+  # - trigger: state
+  #   entity_id: light.master_bedroom
+  #   to: "on"
+  #   id: night_off
+
+conditions: []
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id:
+              - night_on
+        sequence:
+          - action: switch.turn_on
+            target:
+              entity_id: switch.wood_stove_monitor_night_ember_mode
+
+      # If using the optional bedroom light trigger above, only dim when dark/evening:
+      # - conditions:
+      #     - condition: trigger
+      #       id:
+      #         - bedroom_dark
+      #     - condition: state
+      #       entity_id: sun.sun
+      #       state: below_horizon
+      #   sequence:
+      #     - action: switch.turn_on
+      #       target:
+      #         entity_id: switch.wood_stove_monitor_night_ember_mode
+
+      - conditions:
+          - condition: trigger
+            id:
+              - night_off
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: switch.wood_stove_monitor_night_ember_mode
+mode: single

@@ -1,0 +1,63 @@
+# ==============================================================================
+# Example Flue Temperature Probe — ESP8266 (Wemos D1 Mini) + MAX6675 Thermocouple
+# ==============================================================================
+# Optional companion sensor config if you don't already have a wood stove
+# temperature sensor in Home Assistant.
+#
+# Hardware:
+#   - ESP8266 Wemos D1 Mini (or similar ESP8266/ESP32 board)
+#   - MAX6675 K-Type Thermocouple Amplifier + high-temp K-type flue probe
+#
+# Wiring (MAX6675 -> D1 Mini):
+#   VCC -> 3V3
+#   GND -> GND
+#   SCK -> D5 (GPIO14)
+#   SO  -> D6 (GPIO12)
+#   CS  -> D8 (GPIO15)
+#
+# Note: ESPHome reports MAX6675 temperatures in °C by default; Home Assistant
+# automatically converts to °F if your HA unit system is US/Imperial.
+# ==============================================================================
+
+substitutions:
+  device_name: woodstove-probe
+  friendly_name: "Wood Stove Probe"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp8266:
+  board: d1_mini
+
+logger:
+
+# Native Home Assistant API (ESPHome Builder can generate an encryption key for you)
+api:
+  # encryption:
+  #   key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    # password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Fallback hotspot if Wi-Fi connection fails
+  ap:
+    ssid: "Woodstove-Probe Fallback"
+    # password: !secret fallback_ap_password
+
+captive_portal:
+
+spi:
+  miso_pin: D6
+  clk_pin: D5
+
+sensor:
+  - platform: max6675
+    name: "Wood Stove Flue Temperature"
+    cs_pin: D8
+    update_interval: 15s

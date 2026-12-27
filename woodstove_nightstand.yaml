@@ -1,0 +1,2433 @@
+# ==============================================================================
+# Nightstand Wood Stove Monitor — Waveshare ESP32-S3-Touch-LCD-1.46
+# ==============================================================================
+# A bedside wood stove temperature & burn-stage monitor built with ESPHome +
+# LVGL that subscribes to any wood stove temperature sensor in Home Assistant.
+#
+# Hardware: Waveshare ESP32-S3-Touch-LCD-1.46 (412x412 round QSPI IPS, SPD2010
+#           display & capacitive touch, TCA9554/PCA9554 IO expander, PCM5101
+#           I2S audio DAC + onboard speaker, PWM dimmable backlight).
+#
+# Quick Setup:
+#   1. Edit `substitutions:` below (especially `stove_temp_entity`).
+#   2. Paste into ESPHome Builder (requires ESPHome 2026.10+) and flash.
+#   3. Tune exact stove zones & alert thresholds live in Home Assistant under
+#      the device's Configuration card (saved in flash, no reflashing needed).
+# ==============================================================================
+
+substitutions:
+  # --- Device Identity ---
+  device_name: woodstove-nightstand
+  friendly_name: "Wood Stove Monitor"
+  fallback_ap_ssid: "Woodstove-Monitor Fallback"
+
+  # --- REQUIRED: Your Home Assistant wood stove temperature sensor entity ---
+  # Change this to match your sensor in Home Assistant (Developer Tools -> States).
+  stove_temp_entity: sensor.woodstove_temperature
+
+  # --- Units & Audio ---
+  # Set to "°F" or "°C" to match your Home Assistant sensor's reported unit.
+  temp_unit: "°F"
+  # Onboard speaker alert volume ("0%" to "100%")
+  speaker_gain: "65%"
+
+  # --- Default Thresholds (all editable live in Home Assistant!) ---
+  # Defaults below are for an internal flue probe in °F.
+  # For a stove-top surface probe (°F), try: 120 / 250 / 550 / 650.
+  # For a flue probe in °C, try: 65 / 175 / 400 / 480 (climb rate ~8).
+  default_cold_temp: "150"
+  default_cruise_temp: "350"
+  default_hot_stage_temp: "750"
+  default_overfire_temp: "900"
+  default_overfire_hysteresis: "20"
+  default_air_open_temp: "650"
+  default_air_open_rate: "15"
+  default_air_watch_temp: "700"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  min_version: "2026.10.0"
+  on_boot:
+    - priority: 600
+      then:
+        # Latch battery power-hold pin HIGH early (safe on USB-C, required if using Li-Po)
+        - output.turn_on: power_hold
+    - priority: -100
+      then:
+        # Run after LVGL & display initialization completes
+        - script.execute: evaluate_stove_state
+        - script.execute: refresh_ui
+        - script.execute: update_backlight
+        - if:
+            condition:
+              lambda: 'return id(default_screen).active_index().value_or(0) == 1;'
+            then:
+              - lvgl.page.show:
+                  id: page_flame
+                  animation: NONE
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: INFO
+
+# Native Home Assistant API (Home Assistant will auto-discover this device)
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${fallback_ap_ssid}"
+
+captive_portal:
+
+# ==============================================================================
+# HARDWARE BUSES & PERIPHERALS (Waveshare ESP32-S3-Touch-LCD-1.46)
+# ==============================================================================
+i2c:
+  - id: bus_i2c
+    sda: GPIO11
+    scl: GPIO10
+    frequency: 100kHz
+    scan: true
+
+# Onboard TCA9554/PCA9554 I2C I/O expander (handles TP_RST & LCD_RST)
+pca9554:
+  - id: io_expander
+    i2c_id: bus_i2c
+    address: 0x20
+
+# Quad-SPI bus for the 412x412 SPD2010 round IPS display
+spi:
+  - id: display_qspi
+    type: quad
+    clk_pin: GPIO40
+    data_pins:
+      - GPIO46
+      - GPIO45
+      - GPIO42
+      - GPIO41
+
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO5
+    frequency: 1000Hz
+
+  - platform: gpio
+    id: power_hold
+    pin: GPIO7
+
+light:
+  - platform: monochromatic
+    id: screen_backlight
+    name: "Display Backlight"
+    output: backlight_pwm
+    default_transition_length: 400ms
+    restore_mode: ALWAYS_ON
+
+display:
+  - platform: mipi_spi
+    id: main_display
+    # Note: ESPHome also provides board preset `WAVESHARE-ESP32-S3-TOUCH-LCD-1.46`.
+    # Using explicit `SPD2010` + QSPI pins keeps pin overrides transparent.
+    model: SPD2010
+    spi_id: display_qspi
+    bus_mode: quad
+    cs_pin: GPIO21
+    reset_pin:
+      pca9554: io_expander
+      number: 1
+    dimensions:
+      width: 412
+      height: 412
+    data_rate: 40MHz
+    auto_clear_enabled: false
+    update_interval: never
+
+touchscreen:
+  - platform: spd2010
+    id: main_touch
+    i2c_id: bus_i2c
+    display: main_display
+    address: 0x53
+    # 30ms (~33Hz) I2C polling for snappy touch without active-low IRQ quirks
+    update_interval: 30ms
+    reset_pin:
+      pca9554: io_expander
+      number: 0
+    on_touch:
+      - script.execute: handle_touch_wake
+
+# Onboard PCM5101 I2S DAC + Speaker for hot-stove dings & air-watch chimes
+i2s_audio:
+  - id: i2s_bus
+    i2s_lrclk_pin: GPIO38
+    i2s_bclk_pin: GPIO48
+
+speaker:
+  - platform: i2s_audio
+    id: onboard_speaker
+    i2s_audio_id: i2s_bus
+    dac_type: external
+    i2s_dout_pin: GPIO47
+    channel: mono
+    sample_rate: 16000
+    bits_per_sample: 16bit
+
+rtttl:
+  id: stove_chime
+  speaker: onboard_speaker
+  gain: ${speaker_gain}
+
+# Physical hardware buttons (fast tactile navigation & blind night snooze)
+binary_sensor:
+  # Side PWR button (GPIO6): Snooze active alert, or cycle Flame -> Dial -> Curve
+  - platform: gpio
+    id: side_button
+    pin:
+      number: GPIO6
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      - if:
+          condition:
+            lambda: 'return id(alert_type) > 0 && !id(is_snoozed);'
+          then:
+            - script.execute: snooze_alerts
+          else:
+            - script.execute: handle_touch_wake
+            - script.execute: cycle_screen
+
+  # BOOT button (GPIO0): Snooze active alert, or toggle Controls page
+  - platform: gpio
+    id: boot_button
+    pin:
+      number: GPIO0
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      - if:
+          condition:
+            lambda: 'return id(alert_type) > 0 && !id(is_snoozed);'
+          then:
+            - script.execute: snooze_alerts
+          else:
+            - script.execute: handle_touch_wake
+            - script.execute: toggle_controls_screen
+
+  # Exposed to Home Assistant so you can mirror alerts to phone notifications
+  - platform: template
+    id: ha_overfire_alert
+    name: "Overfire Alert"
+    device_class: problem
+    lambda: 'return id(alert_type) == 3;'
+
+  - platform: template
+    id: ha_air_open_alert
+    name: "Air Open Alert"
+    device_class: problem
+    lambda: 'return id(alert_type) == 1 || id(alert_type) == 2;'
+
+  - platform: template
+    id: ha_probe_stale
+    name: "Probe Stale Warning"
+    device_class: problem
+    lambda: 'return id(is_stale);'
+
+# ==============================================================================
+# STATE GLOBALS (Burn Engine, Rate-of-Change, 3-Hr Thermal History, Alerts)
+# ==============================================================================
+globals:
+  - id: stove_temp
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+
+  - id: last_update_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: has_received_temp
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: is_stale
+    type: bool
+    restore_value: no
+    initial_value: 'true'
+
+  # Rolling 3-minute ring buffer sampled every 15s (12 points) for smooth dT/dt
+  - id: rate_ring
+    type: float[12]
+    restore_value: no
+
+  - id: rate_ring_idx
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  - id: rate_ring_count
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  - id: rate_f_per_min
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+
+  - id: cycle_peak
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+
+  # 24-bar rolling thermal sparkline (24 buckets x 7.5 min = 3 hours)
+  - id: hist_bars
+    type: float[24]
+    restore_value: no
+
+  - id: bar_heights
+    type: int[24]
+    restore_value: no
+
+  - id: bar_colors
+    type: uint32_t[24]
+    restore_value: no
+
+  - id: hist_initialized
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  # Alert state: 0=None, 1=Air Watch Target Hit, 2=Runaway Climb, 3=Overfire (>=900F)
+  - id: alert_type
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  - id: is_snoozed
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: snooze_until_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: last_ding_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: wake_until_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: is_awake
+    type: bool
+    restore_value: no
+    initial_value: 'true'
+
+  - id: woke_on_this_touch
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: nav_open
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: nav_hide_at_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: pulse_phase
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  # Computed UI strings & colors (calculated once in C++ and pushed to LVGL)
+  - id: halo_color_hex
+    type: uint32_t
+    restore_value: no
+    initial_value: '0x4A5568'
+
+  - id: hero_color_hex
+    type: uint32_t
+    restore_value: no
+    initial_value: '0xFFF4E6'
+
+  - id: trend_color_hex
+    type: uint32_t
+    restore_value: no
+    initial_value: '0xA09385'
+
+  - id: stage_text
+    type: std::string
+    restore_value: no
+    initial_value: '"WAITING"'
+
+  - id: trend_text
+    type: std::string
+    restore_value: no
+    initial_value: '"Waiting for probe..."'
+
+  - id: peak_text
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+
+  - id: alert_title_text
+    type: std::string
+    restore_value: no
+    initial_value: '"OVERFIRE!"'
+
+  - id: alert_sub_text
+    type: std::string
+    restore_value: no
+    initial_value: '"CHECK STOVE AIR"'
+
+# ==============================================================================
+# HOME ASSISTANT SENSORS & TUNABLE CONTROLS
+# ==============================================================================
+sensor:
+  # Live wood stove flue temperature from Home Assistant
+  - platform: homeassistant
+    id: ha_stove_temp
+    entity_id: ${stove_temp_entity}
+    internal: true
+    on_value:
+      then:
+        - lambda: |-
+            if (std::isnan(x)) return;
+            id(stove_temp) = x;
+            id(last_update_ms) = millis();
+            id(has_received_temp) = true;
+            id(is_stale) = false;
+
+            // Update cycle peak (resets cleanly after stove cools near Cold and starts a new burn)
+            float reset_thresh = id(cold_stove_temp).state + (id(cruise_min_temp).state - id(cold_stove_temp).state) * 0.35f;
+            if (x > id(cycle_peak)) {
+              id(cycle_peak) = x;
+            } else if (x < reset_thresh && id(rate_f_per_min) > 4.0f) {
+              id(cycle_peak) = x;
+            }
+
+            // Initialize 3-hour history bars on first reading so the chart isn't blank
+            if (!id(hist_initialized)) {
+              for (int i = 0; i < 24; i++) {
+                id(hist_bars)[i] = x;
+              }
+              id(hist_initialized) = true;
+            } else {
+              id(hist_bars)[23] = x;
+            }
+        - script.execute: evaluate_stove_state
+        - script.execute: refresh_ui
+        - script.execute: update_backlight
+
+  # Expose computed metrics back to Home Assistant
+  - platform: template
+    id: rate_sensor_ha
+    name: "Stove Rate of Change"
+    unit_of_measurement: "${temp_unit}/min"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'return id(rate_f_per_min);'
+
+  - platform: template
+    id: peak_sensor_ha
+    name: "Stove Cycle Peak"
+    unit_of_measurement: "${temp_unit}"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'return id(cycle_peak);'
+
+text_sensor:
+  - platform: template
+    id: stage_sensor_ha
+    name: "Stove Burn Stage"
+    update_interval: 15s
+    lambda: 'return id(stage_text);'
+
+number:
+  # --- Stove Temperature Zones & Alert Thresholds (HA Configuration Card) ---
+  - platform: template
+    id: hot_ding_temp
+    name: "Overfire Alert Temp"
+    entity_category: config
+    unit_of_measurement: "${temp_unit}"
+    icon: "mdi:fire-alert"
+    min_value: 200
+    max_value: 1200
+    step: 10
+    initial_value: ${default_overfire_temp}
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  - platform: template
+    id: air_open_min_temp
+    name: "Air Open Min Temp"
+    entity_category: config
+    unit_of_measurement: "${temp_unit}"
+    icon: "mdi:thermometer-alert"
+    min_value: 120
+    max_value: 1050
+    step: 10
+    initial_value: ${default_air_open_temp}
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  - platform: template
+    id: air_open_climb_rate
+    name: "Air Open Climb Rate"
+    entity_category: config
+    unit_of_measurement: "${temp_unit}/min"
+    icon: "mdi:trending-up"
+    min_value: 2
+    max_value: 60
+    step: 1
+    initial_value: ${default_air_open_rate}
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  - platform: template
+    id: air_watch_temp
+    name: "Air Watch Target Temp"
+    entity_category: config
+    unit_of_measurement: "${temp_unit}"
+    icon: "mdi:valve"
+    min_value: 120
+    max_value: 1050
+    step: 10
+    initial_value: ${default_air_watch_temp}
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  - platform: template
+    id: hot_stage_temp
+    name: "Hot Stage Temp"
+    entity_category: config
+    unit_of_measurement: "${temp_unit}"
+    icon: "mdi:thermometer-high"
+    min_value: 150
+    max_value: 1100
+    step: 10
+    initial_value: ${default_hot_stage_temp}
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+
+  - platform: template
+    id: cruise_min_temp
+    name: "Cruise Min Temp"
+    entity_category: config
+    unit_of_measurement: "${temp_unit}"
+    icon: "mdi:fire"
+    min_value: 80
+    max_value: 600
+    step: 10
+    initial_value: ${default_cruise_temp}
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+
+  - platform: template
+    id: cold_stove_temp
+    name: "Cold Stove Temp"
+    entity_category: config
+    unit_of_measurement: "${temp_unit}"
+    icon: "mdi:snowflake"
+    min_value: 40
+    max_value: 300
+    step: 10
+    initial_value: ${default_cold_temp}
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+
+  - platform: template
+    id: snooze_minutes
+    name: "Snooze Duration"
+    entity_category: config
+    unit_of_measurement: "min"
+    icon: "mdi:alarm-snooze"
+    min_value: 5
+    max_value: 60
+    step: 5
+    initial_value: 15
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: refresh_ui
+
+  - platform: template
+    id: overfire_ding_interval
+    name: "Overfire Ding Interval"
+    entity_category: config
+    unit_of_measurement: "s"
+    icon: "mdi:timer-outline"
+    min_value: 10
+    max_value: 120
+    step: 5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+
+  # Warm ember night brightness (set to 0% if you prefer screen completely off at night)
+  - platform: template
+    id: night_brightness
+    name: "Night Ember Brightness"
+    entity_category: config
+    unit_of_measurement: "%"
+    icon: "mdi:brightness-4"
+    min_value: 0
+    max_value: 40
+    step: 1
+    initial_value: 8
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: update_backlight
+
+  - platform: template
+    id: day_brightness
+    name: "Day Brightness"
+    entity_category: config
+    unit_of_measurement: "%"
+    icon: "mdi:brightness-7"
+    min_value: 15
+    max_value: 100
+    step: 5
+    initial_value: 75
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: update_backlight
+
+  # Sweep this slider (with Flame Demo Mode ON) to preview coals -> roaring fire live!
+  - platform: template
+    id: flame_demo_temp
+    name: "Flame Demo Temp"
+    unit_of_measurement: "${temp_unit}"
+    icon: "mdi:fire"
+    min_value: 40
+    max_value: 1100
+    step: 20
+    initial_value: 550
+    optimistic: true
+    restore_value: false
+    on_value:
+      - script.execute: refresh_ui
+
+switch:
+  # Toggle warm ember night mode (can also be automated at bedtime in Home Assistant)
+  - platform: template
+    id: night_ember_mode
+    name: "Night Ember Mode"
+    icon: "mdi:weather-night"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+    on_turn_off:
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  # Arm after loading wood with the air open — dings when flue hits Air Watch Target Temp
+  - platform: template
+    id: air_watch_mode
+    name: "Air Watch Mode"
+    icon: "mdi:bell-ring-outline"
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+    on_turn_off:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  - platform: template
+    id: speaker_muted
+    name: "Mute Speaker"
+    icon: "mdi:volume-off"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - rtttl.stop:
+          id: stove_chime
+
+  # Enable/disable automatic "AIR OPEN?" rapid-climb detection
+  - platform: template
+    id: air_open_alert_enabled
+    name: "Air Open Alert Enabled"
+    entity_category: config
+    icon: "mdi:alert-outline"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+    on_turn_off:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  # Turn OFF to make "AIR OPEN?" visual-only while keeping speaker dings for Overfire & Air Watch
+  - platform: template
+    id: air_open_sound_enabled
+    name: "Air Open Alert Sound"
+    entity_category: config
+    icon: "mdi:volume-high"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  # Preview different fire intensities on Flame View without affecting real alarms/history
+  - platform: template
+    id: flame_demo_mode
+    name: "Flame Demo Mode"
+    icon: "mdi:test-tube"
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - lvgl.page.show:
+          id: page_flame
+          animation: FADE_IN
+      - script.execute: refresh_ui
+    on_turn_off:
+      - script.execute: refresh_ui
+
+select:
+  - platform: template
+    id: color_palette
+    name: "Color Palette"
+    entity_category: config
+    icon: "mdi:palette"
+    options:
+      - "Warm Ember"
+      - "Heat Spectrum"
+    initial_option: "Warm Ember"
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+
+  - platform: template
+    id: default_screen
+    name: "Default Home Screen"
+    icon: "mdi:television-shimmer"
+    options:
+      - "Glow Dial"
+      - "Flame View"
+    initial_option: "Glow Dial"
+    optimistic: true
+    restore_value: true
+    on_value:
+      - if:
+          condition:
+            lambda: 'return id(default_screen).active_index().value_or(0) == 1;'
+          then:
+            - lvgl.page.show:
+                id: page_flame
+                animation: FADE_IN
+          else:
+            - lvgl.page.show:
+                id: page_dial
+                animation: FADE_IN
+
+button:
+  - platform: template
+    id: btn_snooze_ha
+    name: "Snooze Alerts"
+    icon: "mdi:alarm-snooze"
+    on_press:
+      - script.execute: snooze_alerts
+
+  - platform: template
+    id: btn_test_chime_ha
+    name: "Test Ding Chime"
+    icon: "mdi:bell-ring"
+    on_press:
+      - rtttl.play:
+          id: stove_chime
+          rtttl: 'ding:d=4,o=5,b=140:8g,8c6'
+
+# ==============================================================================
+# PERIODIC INTERVALS (Rate Sampling, 3-Hr History Shift, Watchdog, Alert Pulse)
+# ==============================================================================
+interval:
+  # Real-time ~18 FPS 3-octave vertically-stretched curling fire shader + fractured coal bed + spark trails
+  # (runs ONLY when Flame View is visible; 0% CPU on other pages)
+  - interval: 55ms
+    then:
+      - lambda: |-
+          if (!id(page_flame).is_showing()) return;
+          if (id(alert_type) > 0 && !id(is_snoozed)) return;
+
+          lv_obj_t *canvas_obj = id(flame_canvas);
+          if (canvas_obj == nullptr) return;
+
+          #if LVGL_VERSION_MAJOR >= 9
+            lv_draw_buf_t *dbuf = lv_canvas_get_draw_buf(canvas_obj);
+            if (dbuf == nullptr || dbuf->data == nullptr) return;
+            uint16_t *px_buf = (uint16_t *)dbuf->data;
+            const int stride = dbuf->header.stride / 2;
+          #else
+            lv_img_dsc_t *img = lv_canvas_get_img(canvas_obj);
+            if (img == nullptr || img->data == nullptr) return;
+            uint16_t *px_buf = (uint16_t *)img->data;
+            const int stride = img->header.w;
+          #endif
+
+          // 120x68 turbulence grid upscaled 3x3 bilinearly -> 360x204 hearth canvas (100% below trend text!)
+          static const int GW = 120;
+          static const int GH = 68;
+          static const int CW = 360;
+          static const int CH = 204;
+
+          // Build 256-step photographic wood-fire palette + seamless 128x128 smooth noise table ONCE
+          static bool init_done = false;
+          static uint16_t pal[256];
+          static uint8_t ntab[128 * 128];
+          static uint32_t rng = 0x2468ACE1;
+          auto next_rng = [&]() -> uint32_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+          };
+
+          if (!init_done) {
+            // 1. Luminous photographic wood-fire blackbody gradient
+            for (int i = 0; i < 256; i++) {
+              uint8_t r = 0, g = 0, b = 0;
+              if (i <= 18) {
+                r = 0; g = 0; b = 0;
+              } else if (i <= 75) {
+                float u = (i - 18) / 57.0f;
+                r = (uint8_t)(powf(u, 1.65f) * 190.0f);
+                g = (uint8_t)(powf(u, 2.20f) * 26.0f);
+                b = 0;
+              } else if (i <= 145) {
+                float u = (i - 75) / 70.0f;
+                r = (uint8_t)(190.0f + u * 65.0f);
+                g = (uint8_t)(26.0f + u * 108.0f);
+                b = (uint8_t)(powf(u, 1.80f) * 10.0f);
+              } else if (i <= 212) {
+                float u = (i - 145) / 67.0f;
+                r = 255;
+                g = (uint8_t)(134.0f + u * 96.0f);
+                b = (uint8_t)(10.0f + u * 68.0f);
+              } else {
+                float u = (i - 212) / 43.0f;
+                r = 255;
+                g = (uint8_t)(230.0f + u * 25.0f);
+                b = (uint8_t)(78.0f + u * 172.0f);
+              }
+              #if LVGL_VERSION_MAJOR >= 9
+                lv_canvas_set_px(canvas_obj, 0, 0, lv_color_make(r, g, b), LV_OPA_COVER);
+              #else
+                lv_canvas_set_px_color(canvas_obj, 0, 0, lv_color_make(r, g, b));
+              #endif
+              pal[i] = px_buf[0];
+            }
+
+            // 2. Seamless 128x128 smooth value-noise table from 16x16 lattice (ultra-silky, zero aliasing)
+            uint8_t lat[16][16];
+            for (int ly = 0; ly < 16; ly++) {
+              for (int lx = 0; lx < 16; lx++) {
+                lat[ly][lx] = (uint8_t)(next_rng() & 0xFF);
+              }
+            }
+            for (int y = 0; y < 128; y++) {
+              int y0 = y >> 3, y1 = (y0 + 1) & 15;
+              float fy = (y & 7) / 8.0f;
+              float sy = fy * fy * (3.0f - 2.0f * fy);
+              for (int x = 0; x < 128; x++) {
+                int x0 = x >> 3, x1 = (x0 + 1) & 15;
+                float fx = (x & 7) / 8.0f;
+                float sx = fx * fx * (3.0f - 2.0f * fx);
+                float top = lat[y0][x0] * (1.0f - sx) + lat[y0][x1] * sx;
+                float bot = lat[y1][x0] * (1.0f - sx) + lat[y1][x1] * sx;
+                ntab[y * 128 + x] = (uint8_t)(top * (1.0f - sy) + bot * sy);
+              }
+            }
+
+            // 3. Zero-clear entire 360x228 PSRAM canvas buffer
+            for (int y = 0; y < CH; y++) {
+              uint16_t *row_ptr = &px_buf[y * stride];
+              for (int x = 0; x < CW; x++) row_ptr[x] = pal[0];
+            }
+            init_done = true;
+          }
+
+          // Fast fixed-point (8.4) bilinear sampler into 128x128 seamless noise table
+          auto sample_n = [&](int fx, int fy) -> int {
+            int ix = (fx >> 4) & 127;
+            int iy = (fy >> 4) & 127;
+            int ix1 = (ix + 1) & 127;
+            int iy1 = (iy + 1) & 127;
+            int tx = fx & 15;
+            int ty = fy & 15;
+            const uint8_t *r0 = &ntab[iy * 128];
+            const uint8_t *r1 = &ntab[iy1 * 128];
+            int a = r0[ix] * (16 - tx) + r0[ix1] * tx;
+            int b = r1[ix] * (16 - tx) + r1[ix1] * tx;
+            return (a * (16 - ty) + b * ty) >> 8;
+          };
+
+          static uint8_t heat[GH * GW];
+          static float scroll1 = 0.0f;
+          static float scroll2 = 0.0f;
+          static float scroll3 = 0.0f;
+          static float t_sec = 0.0f;
+          t_sec += 0.055f;
+
+          // Map stove temperature (or HA Flame Demo Temp) dynamically across Cold -> Overfire range
+          float temp = id(flame_demo_mode).state ? id(flame_demo_temp).state : id(stove_temp);
+          if (std::isnan(temp)) temp = 100.0f;
+          float cold_t = id(cold_stove_temp).state;
+          float cruise_t = id(cruise_min_temp).state;
+          float over_t = id(hot_ding_temp).state;
+          float span = (over_t - cold_t > 120.0f) ? (over_t - cold_t) : 120.0f;
+          float intensity = (temp - (cold_t - 30.0f)) / span;
+          if (intensity < 0.0f) intensity = 0.0f;
+          if (intensity > 1.0f) intensity = 1.0f;
+
+          // Flame rise speed scales smoothly with stove heat (wrap mod 2048 = 128*16 for zero seam)
+          float rise_spd = 14.0f + intensity * 26.0f;
+          scroll1 = fmodf(scroll1 + rise_spd * 1.00f, 2048.0f);
+          scroll2 = fmodf(scroll2 + rise_spd * 1.67f, 2048.0f);
+          scroll3 = fmodf(scroll3 + rise_spd * 2.55f, 2048.0f);
+
+          const int sc1 = (int)scroll1;
+          const int sc2 = (int)scroll2;
+          const int sc3 = (int)scroll3;
+          const int sc_coal_x = (int)fmodf(t_sec * 5.0f, 2048.0f);
+          const int sc_coal_y = (int)fmodf(t_sec * 3.0f, 2048.0f);
+
+          const float flame_h = 0.16f + 0.74f * powf(intensity, 0.72f);
+          const float inv_flame_h = 1.0f / (flame_h > 0.08f ? flame_h : 0.08f);
+          const float vis_span = (cruise_t - cold_t > 80.0f) ? (cruise_t - cold_t) : 80.0f;
+          const float flame_vis = (temp <= cold_t + 15.0f) ? 0.0f
+                                : ((temp >= cold_t + 15.0f + vis_span) ? 1.0f : (temp - (cold_t + 15.0f)) / vis_span);
+          const float flame_gain = (intensity < 0.01f) ? 0.0f
+                                 : (125.0f + 180.0f * powf(intensity, 0.62f)) * (0.22f + 0.78f * flame_vis);
+          const float coal_gain = (intensity < 0.008f) ? 0.0f
+                                : (138.0f + 100.0f * sqrtf(intensity)) * 1.35f;
+          const float sway_base = sinf(t_sec * 1.3f) * 34.0f + sinf(t_sec * 2.9f) * 14.0f;
+
+          // Precompute per-column normalized X and coal breathing phase
+          float nx_arr[GW];
+          float breathe_phase[GW];
+          for (int gx = 0; gx < GW; gx++) {
+            float nx = (gx - 59.5f) * (1.0f / 59.5f);
+            nx_arr[gx] = nx;
+            breathe_phase[gx] = t_sec * 1.2f + nx * 3.2f;
+          }
+
+          // 1. Evaluate 3-octave vertically-stretched curling flames + fractured glowing coal bed
+          for (int gy = 0; gy < GH; gy++) {
+            float v = (float)(GH - 1 - gy) / (float)(GH - 1);  // 0.0 at bottom, 1.0 at top
+            float half_w = 0.94f - v * 0.42f;
+            float inv_hw = 1.0f / half_w;
+
+            // Smooth fade across top 30% of canvas so roaring flames taper into wispy points (never a flat cut!)
+            float top_fade = (v > 0.68f) ? ((0.98f - v) * (1.0f / 0.30f)) : 1.0f;
+            if (top_fade < 0.0f) top_fade = 0.0f;
+            top_fade = top_fade * top_fade * (3.0f - 2.0f * top_fade);
+
+            float height_env = 1.0f - v * inv_flame_h;
+            float turb_weight = 0.78f + v * 0.65f;
+            int row_sway = (int)(sway_base * v * sqrtf(v + 0.001f));
+            int w2_amp = 16 + (int)(v * 48.0f);
+            int wx_amp = 28 + (int)(v * 115.0f);
+            int wy_amp = 12 + (int)(v * 34.0f);
+            int fy1 = gy * 7 + sc1;
+            int fy2 = gy * 12 + sc2;
+            int fy3 = gy * 21 + sc3;
+
+            bool in_coal = (v < 0.28f && coal_gain > 0.5f);
+            float coal_z = in_coal ? powf((0.28f - v) * (1.0f / 0.28f), 1.25f) : 0.0f;
+            int cy1 = gy * 24;
+            int cy2 = gy * 38 - sc_coal_y;
+
+            uint8_t *hrow = &heat[gy * GW];
+            for (int gx = 0; gx < GW; gx++) {
+              float ax = fabsf(nx_arr[gx]) * inv_hw;
+              if (ax >= 1.0f || (flame_gain <= 0.5f && !in_coal)) {
+                hrow[gx] = 0;
+                continue;
+              }
+              // Flat-top plateau firebox mask (broad hearth, smooth outer curve)
+              float edge = 1.0f;
+              if (ax > 0.25f) {
+                float u = (ax - 0.25f) * (1.0f / 0.75f);
+                edge = 1.0f - u * u * (3.0f - 2.0f * u);
+              }
+
+              float flame_val = 0.0f;
+              if (flame_gain > 0.5f && height_env > -0.75f) {
+                // Vertically stretched 3-octave curled turbulence -> tall separate licking flame ribbons!
+                int n3 = sample_n(gx * 44 + (row_sway << 1), fy3);
+                int wx2 = gx * 24 + row_sway + (((n3 - 128) * w2_amp) >> 7);
+                int n2 = sample_n(wx2, fy2);
+                int wx1 = gx * 13 + row_sway + (((n2 - 128) * wx_amp) >> 7);
+                int wy1 = fy1 + (((n3 - 128) * wy_amp) >> 7);
+                int n1 = sample_n(wx1, wy1);
+
+                float tf = ((n1 * 148 + n2 * 76 + n3 * 32) >> 8) * (1.0f / 255.0f);
+                float ts = tf * tf * (3.0f - 2.0f * tf);
+
+                float raw = (height_env * 1.05f + (ts - 0.44f) * turb_weight)
+                          * (0.52f + 0.78f * ts) * edge * top_fade;
+                if (raw > 0.0f) {
+                  flame_val = raw * flame_gain;
+                  if (flame_val > 255.0f) flame_val = 255.0f;
+                }
+              }
+
+              // Fractured glowing coal bed & dark charred wood chunks at the base
+              float coal_val = 0.0f;
+              if (in_coal) {
+                int cn1 = sample_n(gx * 22, cy1);
+                int cn2 = sample_n(gx * 42 + sc_coal_x, cy2);
+                float cracks = ((cn1 * 168 + cn2 * 88) >> 8) * (1.0f / 255.0f);
+                if (cracks > 0.24f) {
+                  float cu = (cracks - 0.24f) * (1.0f / 0.76f);
+                  float breathe = 0.78f + 0.22f * sinf(breathe_phase[gx] + cracks * 4.5f);
+                  coal_val = (cu * sqrtf(cu)) * breathe * coal_z * edge * coal_gain;
+                  if (coal_val > 225.0f) coal_val = 225.0f;
+                }
+              }
+
+              float out_v = (flame_val > coal_val) ? flame_val : coal_val;
+              hrow[gx] = (uint8_t)out_v;
+            }
+          }
+
+          // 2. Smooth 3x3 bilinear upscale of ALL 120x114 cells -> 360x342 RGB565 buffer
+          const bool night_dim = id(night_ember_mode).state && !id(is_awake) && !id(flame_demo_mode).state;
+          for (int gy = 0; gy < GH; gy++) {
+            const uint8_t *r0 = &heat[gy * GW];
+            const uint8_t *r1 = &heat[((gy + 1 < GH) ? (gy + 1) : (GH - 1)) * GW];
+            int py0 = gy * 3;
+            for (int gx = 0; gx < GW; gx++) {
+              int gx1 = (gx + 1 < GW) ? (gx + 1) : (GW - 1);
+              int h00 = r0[gx],  h10 = r0[gx1];
+              int h01 = r1[gx],  h11 = r1[gx1];
+
+              int px0 = gx * 3;
+              // Fast black-sky skip
+              if ((h00 | h10 | h01 | h11) <= 18) {
+                uint16_t *d0 = &px_buf[py0 * stride + px0];
+                uint16_t *d1 = d0 + stride;
+                uint16_t *d2 = d1 + stride;
+                uint16_t bk = pal[0];
+                d0[0] = bk; d0[1] = bk; d0[2] = bk;
+                d1[0] = bk; d1[1] = bk; d1[2] = bk;
+                d2[0] = bk; d2[1] = bk; d2[2] = bk;
+                continue;
+              }
+
+              // Vertical 3-tap interp using fast exact /3 multiply-shift: (x * 21846) >> 16
+              int l0 = h00, l1 = ((h00 * 2 + h01) * 21846) >> 16, l2 = ((h00 + h01 * 2) * 21846) >> 16;
+              int q0 = h10, q1 = ((h10 * 2 + h11) * 21846) >> 16, q2 = ((h10 + h11 * 2) * 21846) >> 16;
+
+              int L[3] = {l0, l1, l2};
+              int R[3] = {q0, q1, q2};
+              for (int dy = 0; dy < 3; dy++) {
+                int a = L[dy], b = R[dy];
+                int c0 = a;
+                int c1 = ((a * 2 + b) * 21846) >> 16;
+                int c2 = ((a + b * 2) * 21846) >> 16;
+                if (night_dim) {
+                  c0 = (c0 * 200) >> 8;
+                  c1 = (c1 * 200) >> 8;
+                  c2 = (c2 * 200) >> 8;
+                }
+                uint16_t *dst = &px_buf[(py0 + dy) * stride + px0];
+                dst[0] = pal[c0];
+                dst[1] = pal[c1];
+                dst[2] = pal[c2];
+              }
+            }
+          }
+
+          // 3. 18 twinkling rising ember sparks with soft orange motion trails
+          struct Spark { float x, y, vx, vy; int life, max_life; };
+          static Spark sparks[18] = {};
+          const int active_sparks = (intensity < 0.015f) ? 0 : (int)(5 + intensity * 13.0f);
+          for (int i = 0; i < 18; i++) {
+            Spark &s = sparks[i];
+            if (s.life <= 0) {
+              if (i < active_sparks && (next_rng() % 18) == 0) {
+                s.x = 75.0f + (next_rng() % 210);
+                s.y = (float)(CH - 28) + (next_rng() % 22);
+                s.vx = ((int)(next_rng() % 11) - 5) * 0.25f;
+                s.vy = -(1.5f + intensity * 2.4f + (next_rng() % 10) * 0.12f);
+                s.max_life = 20 + (int)(next_rng() % 30);
+                s.life = s.max_life;
+              }
+              continue;
+            }
+            float dx = s.vx + sinf(t_sec * 3.4f + i * 1.7f) * 0.65f;
+            s.x += dx;
+            s.y += s.vy;
+            s.life--;
+            int ix = (int)s.x;
+            int iy = (int)s.y;
+            if (ix >= 3 && ix < CW - 4 && iy >= 3 && iy < CH - 5) {
+              float twinkle = 0.80f + 0.20f * sinf(t_sec * 18.0f + i * 2.9f);
+              int h_head = (int)((s.life * 245.0f / s.max_life) * twinkle);
+              if (night_dim) h_head = (h_head * 200) >> 8;
+              if (h_head > 255) h_head = 255;
+              // Only draw spark where it is brighter than the background flame behind it
+              int bg_h = heat[(iy / 3) * GW + (ix / 3)];
+              if (h_head > bg_h) {
+                int h_tail = (h_head * 145) >> 8;
+                uint16_t c_head = pal[h_head];
+                uint16_t c_tail = pal[h_tail];
+                int tx = ix - (int)(dx * 1.2f);
+                int ty = iy - (int)(s.vy * 0.8f);
+                if (tx >= 1 && tx < CW - 2 && ty >= 1 && ty < CH - 2 && h_tail > heat[(ty / 3) * GW + (tx / 3)]) {
+                  px_buf[ty * stride + tx] = c_tail;
+                  px_buf[(ty + 1) * stride + tx] = c_tail;
+                }
+                px_buf[iy * stride + ix] = c_head;
+                px_buf[iy * stride + ix + 1] = c_head;
+                px_buf[(iy + 1) * stride + ix] = c_head;
+                px_buf[(iy + 1) * stride + ix + 1] = c_head;
+              }
+            } else {
+              s.life = 0;
+            }
+          }
+
+          lv_obj_invalidate(canvas_obj);
+
+  # Sample temperature every 15s for smooth 3-minute dT/dt rate of change
+  - interval: 15s
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          // Stale watchdog: flag offline if no update from HA for > 3 minutes
+          if (!id(has_received_temp) || (now - id(last_update_ms)) > 180000UL) {
+            id(is_stale) = true;
+            id(rate_f_per_min) = 0.0f;
+            return;
+          }
+          id(is_stale) = false;
+
+          float t = id(stove_temp);
+          int idx = id(rate_ring_idx);
+          id(rate_ring)[idx] = t;
+          id(rate_ring_idx) = (idx + 1) % 12;
+          if (id(rate_ring_count) < 12) id(rate_ring_count)++;
+
+          // Calculate rate over available window (up to 3 min = 11 intervals * 15s)
+          if (id(rate_ring_count) >= 3) {
+            int oldest_idx = (id(rate_ring_count) < 12) ? 0 : id(rate_ring_idx);
+            float oldest_t = id(rate_ring)[oldest_idx];
+            float minutes = ((id(rate_ring_count) - 1) * 15.0f) / 60.0f;
+            if (minutes > 0.1f) {
+              id(rate_f_per_min) = (t - oldest_t) / minutes;
+            }
+          }
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  # Shift 24-bucket thermal sparkline every 7.5 minutes (24 * 7.5m = 3 hours)
+  - interval: 450s
+    then:
+      - lambda: |-
+          if (!id(hist_initialized) || std::isnan(id(stove_temp))) return;
+          for (int i = 0; i < 23; i++) {
+            id(hist_bars)[i] = id(hist_bars)[i + 1];
+          }
+          id(hist_bars)[23] = id(stove_temp);
+      - script.execute: evaluate_stove_state
+      - script.execute: refresh_ui
+
+  # 1-second alert pulse, snooze expiry, wake expiry, and repeating overfire ding
+  - interval: 1s
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          bool was_snoozed = id(is_snoozed);
+          if (id(is_snoozed) && (int32_t)(now - id(snooze_until_ms)) >= 0) {
+            id(is_snoozed) = false;
+          }
+          bool was_awake = id(is_awake);
+          bool now_awake = (int32_t)(now - id(wake_until_ms)) < 0;
+          id(is_awake) = now_awake;
+          if (was_awake != now_awake || was_snoozed != id(is_snoozed)) {
+            id(evaluate_stove_state).execute();
+            id(refresh_ui).execute();
+            id(update_backlight).execute();
+          }
+
+      # Auto-hide the 2x2 Quick Nav overlay after 6 seconds of inactivity
+      - if:
+          condition:
+            lambda: 'return id(nav_open) && (int32_t)(millis() - id(nav_hide_at_ms)) >= 0;'
+          then:
+            - lambda: 'id(nav_open) = false;'
+            - lvgl.widget.hide: nav_overlay
+
+      - if:
+          condition:
+            lambda: 'return id(alert_type) > 0 && !id(is_snoozed);'
+          then:
+            - lambda: 'id(pulse_phase) = !id(pulse_phase);'
+            - lvgl.arc.update:
+                id: alert_ring
+                indicator:
+                  arc_color: !lambda |-
+                    if (id(alert_type) == 3) {
+                      return id(pulse_phase) ? lv_color_hex(0xFF1E1E) : lv_color_hex(0x7A0909);
+                    }
+                    return id(pulse_phase) ? lv_color_hex(0xFF7A00) : lv_color_hex(0x663000);
+            # Sound onboard speaker ding (respects Mute Speaker, Air Open Alert Sound, and Overfire Ding Interval)
+            - if:
+                condition:
+                  lambda: |-
+                    if (id(speaker_muted).state) return false;
+                    if (id(alert_type) == 2 && !id(air_open_sound_enabled).state) return false;
+                    uint32_t elapsed = millis() - id(last_ding_ms);
+                    if (id(alert_type) == 3) {
+                      uint32_t over_ms = (uint32_t)(id(overfire_ding_interval).state * 1000.0f);
+                      return (id(last_ding_ms) == 0 || elapsed >= over_ms);
+                    }
+                    return (id(last_ding_ms) == 0 || elapsed >= 60000UL);
+                then:
+                  - lambda: 'id(last_ding_ms) = millis();'
+                  - if:
+                      condition:
+                        lambda: 'return id(alert_type) == 3;'
+                      then:
+                        - rtttl.play:
+                            id: stove_chime
+                            rtttl: 'overfire:d=8,o=6,b=180:c,p,c,p,e'
+                      else:
+                        - rtttl.play:
+                            id: stove_chime
+                            rtttl: 'airwatch:d=4,o=5,b=140:8g,8c6'
+
+# ==============================================================================
+# SCRIPTS (Burn State Engine, Color Mapping, Backlight, Alerts, UI Refresh)
+# ==============================================================================
+script:
+  - id: handle_touch_wake
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(is_awake);'
+          then:
+            - lambda: |-
+                id(woke_on_this_touch) = id(night_ember_mode).state;
+                id(wake_until_ms) = millis() + 20000UL;
+                id(is_awake) = true;
+            - script.execute: evaluate_stove_state
+            - script.execute: refresh_ui
+            - script.execute: update_backlight
+          else:
+            - lambda: |-
+                id(woke_on_this_touch) = false;
+                id(wake_until_ms) = millis() + 20000UL;
+
+  - id: handle_screen_tap
+    then:
+      - if:
+          condition:
+            lambda: 'return id(woke_on_this_touch);'
+          then:
+            # First tap in dark Night Ember mode only wakes the screen cleanly
+            - lambda: 'id(woke_on_this_touch) = false;'
+          else:
+            - lambda: |-
+                id(nav_open) = true;
+                id(nav_hide_at_ms) = millis() + 6000UL;
+            - lvgl.widget.show: nav_overlay
+
+  - id: close_nav_overlay
+    then:
+      - lambda: 'id(nav_open) = false;'
+      - lvgl.widget.hide: nav_overlay
+
+  - id: go_home_screen
+    then:
+      - script.execute: close_nav_overlay
+      - if:
+          condition:
+            lambda: 'return id(default_screen).active_index().value_or(0) == 1;'
+          then:
+            - lvgl.page.show:
+                id: page_flame
+                animation: FADE_IN
+          else:
+            - lvgl.page.show:
+                id: page_dial
+                animation: FADE_IN
+
+  - id: cycle_screen
+    then:
+      - script.execute: close_nav_overlay
+      - if:
+          condition:
+            lambda: 'return id(page_flame).is_showing();'
+          then:
+            - lvgl.page.show:
+                id: page_dial
+                animation: FADE_IN
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(page_dial).is_showing();'
+                then:
+                  - lvgl.page.show:
+                      id: page_curve
+                      animation: FADE_IN
+                  - script.execute: refresh_ui
+                else:
+                  - lvgl.page.show:
+                      id: page_flame
+                      animation: FADE_IN
+
+  - id: toggle_controls_screen
+    then:
+      - script.execute: close_nav_overlay
+      - if:
+          condition:
+            lambda: 'return id(page_controls).is_showing();'
+          then:
+            - script.execute: go_home_screen
+          else:
+            - lvgl.page.show:
+                id: page_controls
+                animation: FADE_IN
+            - script.execute: refresh_ui
+
+  - id: snooze_alerts
+    then:
+      - rtttl.stop:
+          id: stove_chime
+      - lambda: |-
+          id(is_snoozed) = true;
+          id(snooze_until_ms) = millis() + (uint32_t)(id(snooze_minutes).state * 60000.0f);
+          id(last_ding_ms) = 0;
+          // If Air Watch triggered, auto-disarm it once acknowledged
+          if (id(alert_type) == 1) {
+            id(air_watch_mode).turn_off();
+          }
+      - lvgl.widget.hide: alert_overlay
+      - script.execute: refresh_ui
+      - script.execute: update_backlight
+
+  - id: update_backlight
+    then:
+      - if:
+          condition:
+            lambda: 'return id(alert_type) > 0 && !id(is_snoozed);'
+          then:
+            - light.turn_on:
+                id: screen_backlight
+                brightness: 0.85
+                transition_length: 250ms
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(night_ember_mode).state && !id(is_awake);'
+                then:
+                  - if:
+                      condition:
+                        lambda: 'return id(night_brightness).state <= 0.5f;'
+                      then:
+                        - light.turn_off:
+                            id: screen_backlight
+                            transition_length: 600ms
+                      else:
+                        - light.turn_on:
+                            id: screen_backlight
+                            brightness: !lambda 'return id(night_brightness).state / 100.0f;'
+                            transition_length: 600ms
+                else:
+                  - light.turn_on:
+                      id: screen_backlight
+                      brightness: !lambda |-
+                        if (id(night_ember_mode).state) {
+                          // Gentle wake brightness at night so it doesn't blind you
+                          return std::min(0.45f, id(day_brightness).state / 100.0f);
+                        }
+                        return id(day_brightness).state / 100.0f;
+                      transition_length: 300ms
+
+  - id: evaluate_stove_state
+    then:
+      - lambda: |-
+          // Helper lambda to map temperature -> RGB hex color for either palette
+          auto temp_to_hex = [&](float temp) -> uint32_t {
+            if (std::isnan(temp)) return 0x4A5568;
+            float cold_t = id(cold_stove_temp).state;
+            float cruise_t = id(cruise_min_temp).state;
+            float hot_stage_t = id(hot_stage_temp).state;
+            float hot_thresh = id(hot_ding_temp).state;
+
+            if (id(color_palette).active_index().value_or(0) == 1) {
+              // Continuous "Heat Spectrum" ramp: Cold (Blue, Hue 240) -> Hot Stage (Red, Hue 0)
+              float spec_span = (hot_stage_t - cold_t > 60.0f) ? (hot_stage_t - cold_t) : 60.0f;
+              float h = (0.0f - 240.0f) / spec_span * (temp - cold_t) + 240.0f;
+              if (h < 0.0f) h = 0.0f;
+              if (h > 240.0f) h = 240.0f;
+              float c = 1.0f;
+              float x_c = 1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f);
+              float r = 0, g = 0, b = 0;
+              if (h < 60)       { r = c; g = x_c; b = 0; }
+              else if (h < 120) { r = x_c; g = c; b = 0; }
+              else if (h < 180) { r = 0; g = c; b = x_c; }
+              else              { r = 0; g = x_c; b = c; }
+              return ((uint32_t)(r * 255) << 16) | ((uint32_t)(g * 255) << 8) | (uint32_t)(b * 255);
+            }
+
+            // Default "Warm Ember" bedside palette scaled to your configured stove zones
+            float mid_cruise_t = (cruise_t + hot_stage_t) * 0.5f;
+            if (temp < cold_t)       return 0x475569;  // Cold: dim cool slate
+            if (temp < cruise_t)     return 0x5B7CFA;  // Coaling / reload window: soft indigo-blue
+            if (temp < mid_cruise_t) return 0xE89B2D;  // Warm cruise: soft gold-amber
+            if (temp < hot_stage_t)  return 0xFF7B1C;  // Active cruise: glowing ember orange
+            if (temp < hot_thresh)   return 0xFF451A;  // Hot / watch air: fiery red-orange
+            return 0xFF1E1E;                           // Overfire (>= Overfire Alert Temp): bright crimson
+          };
+
+          // Update normalized bar heights (0..1000) & colors for all 24 history buckets
+          {
+            float c_t = id(cold_stove_temp).state;
+            float o_t = id(hot_ding_temp).state;
+            float b_span = (o_t - c_t > 60.0f) ? (o_t - c_t) : 60.0f;
+            for (int i = 0; i < 24; i++) {
+              if (!id(hist_initialized)) {
+                id(hist_bars)[i] = c_t;
+              }
+              float pct = (id(hist_bars)[i] - c_t) / b_span;
+              if (pct < 0.0f) pct = 0.0f;
+              if (pct > 1.0f) pct = 1.0f;
+              id(bar_heights)[i] = (int)(pct * 1000.0f);
+              id(bar_colors)[i] = temp_to_hex(id(hist_bars)[i]);
+            }
+          }
+
+          if (id(is_stale) || std::isnan(id(stove_temp))) {
+            id(stage_text) = id(has_received_temp) ? "OFFLINE" : "WAITING";
+            id(trend_text) = id(has_received_temp) ? "Probe signal stale" : "Connecting to HA...";
+            id(peak_text) = "";
+            id(halo_color_hex) = 0x64748B;
+            id(trend_color_hex) = 0x94A3B8;
+            id(alert_type) = 0;
+            return;
+          }
+
+          float t = id(stove_temp);
+          float r = id(rate_f_per_min);
+          float hot_t = id(hot_ding_temp).state;
+          float watch_t = id(air_watch_temp).state;
+          float cold_t = id(cold_stove_temp).state;
+          float cruise_t = id(cruise_min_temp).state;
+          float hot_stage_t = id(hot_stage_temp).state;
+          float air_min_t = id(air_open_min_temp).state;
+          float air_rate = id(air_open_climb_rate).state;
+          int prev_alert = id(alert_type);
+
+          // Determine alert level (with hysteresis on overfire)
+          int new_alert = 0;
+          if (t >= hot_t || (prev_alert == 3 && t >= (hot_t - ${default_overfire_hysteresis}.0f))) {
+            new_alert = 3;
+            id(alert_title_text) = "OVERFIRE!";
+            id(alert_sub_text) = (r > 2.0f) ? "CLIMBING - CLOSE AIR!" : "STOVE RUNNING VERY HOT";
+          } else if (id(air_open_alert_enabled).state && t >= air_min_t && r >= air_rate) {
+            new_alert = 2;
+            id(alert_title_text) = "AIR OPEN?";
+            char buf[40];
+            snprintf(buf, sizeof(buf), "RISING FAST (+%.0f°/m)", r);
+            id(alert_sub_text) = std::string(buf);
+          } else if (id(air_watch_mode).state && t >= watch_t) {
+            new_alert = 1;
+            id(alert_title_text) = "TURN DOWN AIR";
+            char buf[40];
+            snprintf(buf, sizeof(buf), "Hit %.0f° target", watch_t);
+            id(alert_sub_text) = std::string(buf);
+          }
+
+          // Reset ding timer whenever a new or higher-severity alert begins
+          if (new_alert > prev_alert) {
+            id(last_ding_ms) = 0;
+            if (new_alert == 3) {
+              // Overfire always breaks through a previous Air-Watch snooze
+              id(is_snoozed) = false;
+            }
+          }
+          id(alert_type) = new_alert;
+
+          // Burn stage badge text (using your configured stove zones)
+          if (new_alert == 3)         id(stage_text) = "OVERFIRE!";
+          else if (new_alert == 2)    id(stage_text) = "AIR OPEN?";
+          else if (t >= hot_stage_t)  id(stage_text) = "HOT";
+          else if (t >= cruise_t)     id(stage_text) = "CRUISING";
+          else if (t >= cold_t)       id(stage_text) = "COALING";
+          else                        id(stage_text) = "COLD";
+
+          id(halo_color_hex) = temp_to_hex(t);
+
+          // Trend text & color
+          char tbuf[32];
+          if (r >= 2.5f) {
+            snprintf(tbuf, sizeof(tbuf), "RISING  +%.0f°/m", r);
+            id(trend_color_hex) = (r >= 10.0f) ? 0xFF5A36 : 0xF5A623;
+          } else if (r <= -2.5f) {
+            snprintf(tbuf, sizeof(tbuf), "COOLING  %.0f°/m", r);
+            id(trend_color_hex) = 0x7DA2FF;
+          } else {
+            snprintf(tbuf, sizeof(tbuf), "STEADY");
+            id(trend_color_hex) = 0xA89888;
+          }
+          id(trend_text) = std::string(tbuf);
+
+          // Bottom secondary line: show Air Watch target if armed, else cycle peak
+          char pbuf[36];
+          if (id(air_watch_mode).state) {
+            snprintf(pbuf, sizeof(pbuf), "Air Watch: %.0f°", watch_t);
+          } else if (id(cycle_peak) > cold_t) {
+            snprintf(pbuf, sizeof(pbuf), "Peak %.0f°", id(cycle_peak));
+          } else {
+            pbuf[0] = '\0';
+          }
+          id(peak_text) = std::string(pbuf);
+
+          // Hero numeral tint: warm dim ember tone when sleeping in Night Ember Mode
+          if (id(night_ember_mode).state && !id(is_awake) && new_alert == 0) {
+            id(hero_color_hex) = (t < cruise_t) ? 0x90A4D4 : 0xD98245;
+          } else {
+            id(hero_color_hex) = 0xFFF5E8;
+          }
+
+  - id: refresh_ui
+    then:
+      # Page 1: Main Glow Dial (scaled dynamically across Cold -> Overfire)
+      - lvgl.arc.update:
+          id: dial_arc
+          value: !lambda |-
+            if (std::isnan(id(stove_temp))) return 0;
+            float cold_t = id(cold_stove_temp).state;
+            float over_t = id(hot_ding_temp).state;
+            float span = (over_t - cold_t > 100.0f) ? (over_t - cold_t) : 100.0f;
+            float pct = (id(stove_temp) - cold_t) / span;
+            if (pct < 0.0f) pct = 0.0f;
+            if (pct > 1.0f) pct = 1.0f;
+            return (int)(pct * 1000.0f);
+          indicator:
+            arc_color: !lambda 'return lv_color_hex(id(halo_color_hex));'
+
+      - lvgl.arc.update:
+          id: inner_halo
+          indicator:
+            arc_color: !lambda 'return lv_color_hex(id(halo_color_hex));'
+
+      - lvgl.label.update:
+          id: stage_label
+          text: !lambda 'return id(stage_text);'
+          text_color: !lambda 'return lv_color_hex(id(halo_color_hex));'
+
+      - lvgl.label.update:
+          id: temp_label
+          text: !lambda |-
+            if (std::isnan(id(stove_temp))) return std::string("--");
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%.0f°", id(stove_temp));
+            return std::string(buf);
+          text_color: !lambda 'return lv_color_hex(id(hero_color_hex));'
+
+      - lvgl.label.update:
+          id: trend_label
+          text: !lambda 'return id(trend_text);'
+          text_color: !lambda 'return lv_color_hex(id(trend_color_hex));'
+
+      - lvgl.label.update:
+          id: peak_label
+          text: !lambda 'return id(peak_text);'
+
+      # Page 2: 3-Hr Burn Curve stats & 24 colored thermal bars (only update when Curve page is visible)
+      - if:
+          condition:
+            lambda: 'return id(page_curve).is_showing();'
+          then:
+            - lvgl.label.update:
+                id: curve_stats_label
+                text: !lambda |-
+                  char buf[48];
+                  snprintf(buf, sizeof(buf), "Peak %.0f°  |  %+.0f°/m", id(cycle_peak), id(rate_f_per_min));
+                  return std::string(buf);
+
+            - lvgl.label.update:
+                id: curve_freshness_label
+                text: !lambda |-
+                  if (!id(has_received_temp)) return std::string("Waiting for probe...");
+                  uint32_t age_s = (millis() - id(last_update_ms)) / 1000UL;
+                  char buf[40];
+                  if (age_s < 120) snprintf(buf, sizeof(buf), "Probe updated %lus ago", (unsigned long)age_s);
+                  else snprintf(buf, sizeof(buf), "STALE: %lum ago", (unsigned long)(age_s / 60UL));
+                  return std::string(buf);
+
+            - lvgl.bar.update: { id: bar_0,  value: !lambda 'return id(bar_heights)[0];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[0]);' } }
+            - lvgl.bar.update: { id: bar_1,  value: !lambda 'return id(bar_heights)[1];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[1]);' } }
+            - lvgl.bar.update: { id: bar_2,  value: !lambda 'return id(bar_heights)[2];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[2]);' } }
+            - lvgl.bar.update: { id: bar_3,  value: !lambda 'return id(bar_heights)[3];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[3]);' } }
+            - lvgl.bar.update: { id: bar_4,  value: !lambda 'return id(bar_heights)[4];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[4]);' } }
+            - lvgl.bar.update: { id: bar_5,  value: !lambda 'return id(bar_heights)[5];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[5]);' } }
+            - lvgl.bar.update: { id: bar_6,  value: !lambda 'return id(bar_heights)[6];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[6]);' } }
+            - lvgl.bar.update: { id: bar_7,  value: !lambda 'return id(bar_heights)[7];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[7]);' } }
+            - lvgl.bar.update: { id: bar_8,  value: !lambda 'return id(bar_heights)[8];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[8]);' } }
+            - lvgl.bar.update: { id: bar_9,  value: !lambda 'return id(bar_heights)[9];',  indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[9]);' } }
+            - lvgl.bar.update: { id: bar_10, value: !lambda 'return id(bar_heights)[10];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[10]);' } }
+            - lvgl.bar.update: { id: bar_11, value: !lambda 'return id(bar_heights)[11];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[11]);' } }
+            - lvgl.bar.update: { id: bar_12, value: !lambda 'return id(bar_heights)[12];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[12]);' } }
+            - lvgl.bar.update: { id: bar_13, value: !lambda 'return id(bar_heights)[13];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[13]);' } }
+            - lvgl.bar.update: { id: bar_14, value: !lambda 'return id(bar_heights)[14];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[14]);' } }
+            - lvgl.bar.update: { id: bar_15, value: !lambda 'return id(bar_heights)[15];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[15]);' } }
+            - lvgl.bar.update: { id: bar_16, value: !lambda 'return id(bar_heights)[16];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[16]);' } }
+            - lvgl.bar.update: { id: bar_17, value: !lambda 'return id(bar_heights)[17];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[17]);' } }
+            - lvgl.bar.update: { id: bar_18, value: !lambda 'return id(bar_heights)[18];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[18]);' } }
+            - lvgl.bar.update: { id: bar_19, value: !lambda 'return id(bar_heights)[19];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[19]);' } }
+            - lvgl.bar.update: { id: bar_20, value: !lambda 'return id(bar_heights)[20];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[20]);' } }
+            - lvgl.bar.update: { id: bar_21, value: !lambda 'return id(bar_heights)[21];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[21]);' } }
+            - lvgl.bar.update: { id: bar_22, value: !lambda 'return id(bar_heights)[22];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[22]);' } }
+            - lvgl.bar.update: { id: bar_23, value: !lambda 'return id(bar_heights)[23];', indicator: { bg_color: !lambda 'return lv_color_hex(id(bar_colors)[23]);' } }
+
+      # Page 3: Quick Control labels & active styling
+      - lvgl.label.update:
+          id: lbl_air_watch_btn
+          text: !lambda |-
+            if (id(air_watch_mode).state) {
+              char buf[28];
+              snprintf(buf, sizeof(buf), "AIR WATCH: %.0f°", id(air_watch_temp).state);
+              return std::string(buf);
+            }
+            return std::string("AIR WATCH: OFF");
+
+      - lvgl.widget.update:
+          id: btn_air_watch
+          bg_color: !lambda 'return id(air_watch_mode).state ? lv_color_hex(0x9A4600) : lv_color_hex(0x1C1714);'
+
+      - lvgl.label.update:
+          id: lbl_night_mode_btn
+          text: !lambda 'return id(night_ember_mode).state ? std::string("NIGHT EMBER: ON") : std::string("NIGHT EMBER: OFF");'
+
+      - lvgl.widget.update:
+          id: btn_night_mode
+          bg_color: !lambda 'return id(night_ember_mode).state ? lv_color_hex(0x4A2511) : lv_color_hex(0x1C1714);'
+
+      - lvgl.label.update:
+          id: lbl_snooze_btn
+          text: !lambda |-
+            if (id(is_snoozed)) return std::string("ALERTS SNOOZED");
+            char buf[24];
+            snprintf(buf, sizeof(buf), "SNOOZE %.0fm", id(snooze_minutes).state);
+            return std::string(buf);
+
+      - lvgl.widget.update:
+          id: btn_snooze_ui
+          bg_color: !lambda 'return id(is_snoozed) ? lv_color_hex(0x52301A) : lv_color_hex(0x1C1714);'
+
+      # Page 4: Flame View floating readout
+      - lvgl.label.update:
+          id: flame_stage_lbl
+          text: !lambda |-
+            if (id(flame_demo_mode).state) return std::string("FLAME DEMO");
+            return id(stage_text);
+          text_color: !lambda 'return id(flame_demo_mode).state ? lv_color_hex(0xFFB347) : lv_color_hex(id(halo_color_hex));'
+
+      - lvgl.label.update:
+          id: flame_temp_shadow
+          text: !lambda |-
+            float t = id(flame_demo_mode).state ? id(flame_demo_temp).state : id(stove_temp);
+            if (std::isnan(t)) return std::string("--");
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%.0f°", t);
+            return std::string(buf);
+
+      - lvgl.label.update:
+          id: flame_temp_lbl
+          text: !lambda |-
+            float t = id(flame_demo_mode).state ? id(flame_demo_temp).state : id(stove_temp);
+            if (std::isnan(t)) return std::string("--");
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%.0f°", t);
+            return std::string(buf);
+          text_color: !lambda 'return lv_color_hex(id(hero_color_hex));'
+
+      - lvgl.label.update:
+          id: flame_trend_lbl
+          text: !lambda |-
+            if (id(flame_demo_mode).state) return std::string("Slide Demo Temp in HA");
+            return id(trend_text);
+          text_color: !lambda 'return id(flame_demo_mode).state ? lv_color_hex(0xD4A373) : lv_color_hex(id(trend_color_hex));'
+
+      # Top-layer Full-Screen Alert Overlay
+      - if:
+          condition:
+            lambda: 'return id(alert_type) > 0 && !id(is_snoozed);'
+          then:
+            - lvgl.label.update:
+                id: alert_title_lbl
+                text: !lambda 'return id(alert_title_text);'
+                text_color: !lambda 'return (id(alert_type) == 3) ? lv_color_hex(0xFF2B2B) : lv_color_hex(0xFF8C1A);'
+            - lvgl.label.update:
+                id: alert_temp_lbl
+                text: !lambda |-
+                  char buf[16];
+                  snprintf(buf, sizeof(buf), "%.0f°", id(stove_temp));
+                  return std::string(buf);
+            - lvgl.label.update:
+                id: alert_sub_lbl
+                text: !lambda 'return id(alert_sub_text);'
+            - lvgl.label.update:
+                id: lbl_alert_snooze
+                text: !lambda |-
+                  char buf[24];
+                  snprintf(buf, sizeof(buf), "SNOOZE %.0fm", id(snooze_minutes).state);
+                  return std::string(buf);
+            - lvgl.widget.show: alert_overlay
+          else:
+            - lvgl.widget.hide: alert_overlay
+
+# ==============================================================================
+# TYPOGRAPHY (Montserrat via Google Fonts, cached automatically by ESPHome)
+# ==============================================================================
+font:
+  - file:
+      type: gfonts
+      family: Montserrat
+      weight: 700
+    id: font_hero
+    size: 112
+    glyphs: '0123456789°-. '
+
+  - file:
+      type: gfonts
+      family: Montserrat
+      weight: 700
+    id: font_badge
+    size: 24
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789°?!:.+-/ '
+
+  - file:
+      type: gfonts
+      family: Montserrat
+      weight: 600
+    id: font_medium
+    size: 21
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789°?!:.+-/|() '
+
+  - file:
+      type: gfonts
+      family: Montserrat
+      weight: 500
+    id: font_small
+    size: 17
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789°?!:.+-/|() '
+
+  - file:
+      type: gfonts
+      family: Montserrat
+      weight: 600
+    id: font_tiny
+    size: 14
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789°?!:.+-/|() '
+
+# ==============================================================================
+# LVGL CIRCULAR UI (412x412 Round Screen — Wood Stove Focus, No Clock)
+# ==============================================================================
+lvgl:
+  displays:
+    - main_display
+  touchscreens:
+    - main_touch
+  # Full-frame PSRAM draw buffer sends the entire flame region in one atomic QSPI burst (eliminates horizontal strip tear!)
+  buffer_size: 100%
+  color_depth: 16
+  bg_color: 0x000000
+  on_idle:
+    timeout: 30s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(default_screen).active_index().value_or(0) == 1;'
+          then:
+            - if:
+                condition:
+                  lambda: 'return !id(page_flame).is_showing();'
+                then:
+                  - lvgl.page.show:
+                      id: page_flame
+                      animation: FADE_IN
+          else:
+            - if:
+                condition:
+                  lambda: 'return !id(page_dial).is_showing();'
+                then:
+                  - lvgl.page.show:
+                      id: page_dial
+                      animation: FADE_IN
+
+  theme:
+    button:
+      bg_color: 0x1C1714
+      bg_opa: COVER
+      border_width: 1
+      border_color: 0x3A2E26
+      radius: 22
+      shadow_width: 0
+      text_color: 0xF5E6D3
+      text_font: font_small
+      pressed:
+        bg_color: 0x3A2B20
+    bar:
+      bg_color: 0x171310
+      bg_opa: COVER
+      radius: 3
+      indicator:
+        bg_color: 0x475569
+        radius: 3
+
+  # ----------------------------------------------------------------------------
+  # TOP LAYER: Quick Nav Overlay (Big 2x2 Touch Tiles) + Full-Screen Alert Overlay
+  # ----------------------------------------------------------------------------
+  top_layer:
+    widgets:
+      # Tap anywhere on Dial or Flame View -> pops up 4 huge, easy-to-hit screen tiles
+      - obj:
+          id: nav_overlay
+          hidden: true
+          width: 412
+          height: 412
+          align: CENTER
+          bg_color: 0x000000
+          bg_opa: 78%
+          border_width: 0
+          pad_all: 0
+          scrollbar_mode: "OFF"
+          on_click:
+            - script.execute: close_nav_overlay
+          widgets:
+            - button:
+                align: CENTER
+                x: -74
+                y: -44
+                width: 132
+                height: 70
+                bg_color: 0x24150A
+                border_width: 2
+                border_color: 0xD97706
+                radius: 22
+                on_click:
+                  - script.execute: close_nav_overlay
+                  - lvgl.page.show:
+                      id: page_flame
+                      animation: FADE_IN
+                widgets:
+                  - label:
+                      align: CENTER
+                      text: "FLAME"
+                      text_font: font_badge
+                      text_color: 0xFBBF24
+
+            - button:
+                align: CENTER
+                x: 74
+                y: -44
+                width: 132
+                height: 70
+                bg_color: 0x1E1814
+                border_width: 2
+                border_color: 0xA8896C
+                radius: 22
+                on_click:
+                  - script.execute: close_nav_overlay
+                  - lvgl.page.show:
+                      id: page_dial
+                      animation: FADE_IN
+                widgets:
+                  - label:
+                      align: CENTER
+                      text: "DIAL"
+                      text_font: font_badge
+                      text_color: 0xFFF5E8
+
+            - button:
+                align: CENTER
+                x: -74
+                y: 44
+                width: 132
+                height: 70
+                bg_color: 0x161822
+                border_width: 2
+                border_color: 0x6366F1
+                radius: 22
+                on_click:
+                  - script.execute: close_nav_overlay
+                  - lvgl.page.show:
+                      id: page_curve
+                      animation: FADE_IN
+                  - script.execute: refresh_ui
+                widgets:
+                  - label:
+                      align: CENTER
+                      text: "CURVE"
+                      text_font: font_badge
+                      text_color: 0xC7D2FE
+
+            - button:
+                align: CENTER
+                x: 74
+                y: 44
+                width: 132
+                height: 70
+                bg_color: 0x1C1714
+                border_width: 2
+                border_color: 0x78716C
+                radius: 22
+                on_click:
+                  - script.execute: close_nav_overlay
+                  - lvgl.page.show:
+                      id: page_controls
+                      animation: FADE_IN
+                  - script.execute: refresh_ui
+                widgets:
+                  - label:
+                      align: CENTER
+                      text: "CTRL"
+                      text_font: font_badge
+                      text_color: 0xF5E6D3
+
+            - label:
+                align: CENTER
+                y: 122
+                text: "Tap outside to close"
+                text_font: font_tiny
+                text_color: 0x8A7968
+
+      - obj:
+          id: alert_overlay
+          hidden: true
+          width: 412
+          height: 412
+          align: CENTER
+          bg_color: 0x000000
+          bg_opa: COVER
+          border_width: 0
+          pad_all: 0
+          scrollbar_mode: "OFF"
+          widgets:
+            - arc:
+                id: alert_ring
+                width: 398
+                height: 398
+                align: CENTER
+                start_angle: 0
+                end_angle: 360
+                min_value: 0
+                max_value: 100
+                value: 100
+                adjustable: false
+                arc_width: 22
+                arc_color: 0x2A0808
+                indicator:
+                  arc_width: 22
+                  arc_color: 0xFF1E1E
+                knob:
+                  bg_opa: TRANSP
+
+            - label:
+                id: alert_title_lbl
+                align: CENTER
+                y: -108
+                text: "OVERFIRE!"
+                text_font: font_badge
+                text_color: 0xFF2B2B
+
+            - label:
+                id: alert_temp_lbl
+                align: CENTER
+                y: -20
+                text: "900°"
+                text_font: font_hero
+                text_color: 0xFFFFFF
+
+            - label:
+                id: alert_sub_lbl
+                align: CENTER
+                y: 56
+                text: "CHECK STOVE AIR"
+                text_font: font_medium
+                text_color: 0xFFD0B0
+
+            - button:
+                id: btn_alert_snooze
+                align: CENTER
+                y: 122
+                width: 214
+                height: 54
+                bg_color: 0xB91C1C
+                border_color: 0xFF6B6B
+                radius: 27
+                on_click:
+                  - script.execute: snooze_alerts
+                widgets:
+                  - label:
+                      id: lbl_alert_snooze
+                      align: CENTER
+                      text: "SNOOZE 15m"
+                      text_font: font_badge
+                      text_color: 0xFFFFFF
+
+  # ----------------------------------------------------------------------------
+  # PAGES
+  # ----------------------------------------------------------------------------
+  pages:
+    # ==========================================================================
+    # PAGE 1: GLOW DIAL (Default Bedside View)
+    # ==========================================================================
+    - id: page_dial
+      bg_color: 0x000000
+      bg_opa: COVER
+      widgets:
+        # Outer 270-degree glowing halo gauge (normalized 0..1000 across Cold -> Overfire)
+        - arc:
+            id: dial_arc
+            width: 396
+            height: 396
+            align: CENTER
+            start_angle: 135
+            end_angle: 45
+            min_value: 0
+            max_value: 1000
+            value: 0
+            adjustable: false
+            arc_width: 18
+            arc_rounded: true
+            arc_color: 0x1A1512
+            indicator:
+              arc_width: 18
+              arc_rounded: true
+              arc_color: 0x475569
+            knob:
+              bg_opa: TRANSP
+
+        # Subtle inner concentric hairline ring for instrument depth
+        - arc:
+            id: inner_halo
+            width: 348
+            height: 348
+            align: CENTER
+            start_angle: 135
+            end_angle: 45
+            min_value: 0
+            max_value: 100
+            value: 100
+            adjustable: false
+            arc_width: 2
+            arc_opa: 25%
+            arc_color: 0x1A1512
+            indicator:
+              arc_width: 2
+              arc_opa: 35%
+              arc_color: 0x475569
+            knob:
+              bg_opa: TRANSP
+
+        # Burn stage badge at top
+        - obj:
+            id: stage_pill
+            align: CENTER
+            y: -102
+            width: 184
+            height: 36
+            bg_color: 0x14110F
+            bg_opa: 85%
+            border_width: 1
+            border_color: 0x2B231D
+            radius: 18
+            pad_all: 0
+            scrollbar_mode: "OFF"
+            widgets:
+              - label:
+                  id: stage_label
+                  align: CENTER
+                  text: "WAITING"
+                  text_font: font_badge
+                  text_color: 0x94A3B8
+
+        # Huge center flue temperature readout
+        - label:
+            id: temp_label
+            align: CENTER
+            y: -14
+            text: "--"
+            text_font: font_hero
+            text_color: 0xFFF5E8
+
+        # Rate-of-change direction (RISING / STEADY / COOLING)
+        - label:
+            id: trend_label
+            align: CENTER
+            y: 66
+            text: "Waiting for probe..."
+            text_font: font_medium
+            text_color: 0xA89888
+
+        # Cycle peak or Air Watch target indicator
+        - label:
+            id: peak_label
+            align: CENTER
+            y: 102
+            text: ""
+            text_font: font_small
+            text_color: 0x7A6C5E
+
+        # Full-screen invisible tap target (hidden nav by default -> opens big 2x2 menu)
+        - obj:
+            width: 412
+            height: 412
+            align: CENTER
+            bg_opa: TRANSP
+            border_width: 0
+            scrollbar_mode: "OFF"
+            on_click:
+              - script.execute: handle_screen_tap
+
+    # ==========================================================================
+    # PAGE 2: 3-HOUR THERMAL BURN CURVE
+    # ==========================================================================
+    - id: page_curve
+      bg_color: 0x000000
+      bg_opa: COVER
+      widgets:
+        - label:
+            align: CENTER
+            y: -146
+            text: "3-HR BURN CURVE"
+            text_font: font_small
+            text_color: 0xD4A373
+
+        # 24-bar thermal sparkline container (24 x 7.5 min = 3 hours)
+        - obj:
+            id: sparkline_box
+            align: CENTER
+            y: -14
+            width: 268
+            height: 122
+            bg_color: 0x0B0908
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x241D18
+            radius: 12
+            pad_left: 8
+            pad_right: 8
+            pad_top: 6
+            pad_bottom: 6
+            scrollbar_mode: "OFF"
+            layout:
+              type: FLEX
+              flex_flow: ROW
+              flex_align_main: SPACE_BETWEEN
+              flex_align_cross: CENTER
+            widgets:
+              - bar: { id: bar_0,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_1,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_2,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_3,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_4,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_5,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_6,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_7,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_8,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_9,  width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_10, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_11, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_12, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_13, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_14, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_15, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_16, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_17, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_18, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_19, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_20, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_21, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_22, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+              - bar: { id: bar_23, width: 7, height: 108, min_value: 0, max_value: 1000, value: 0 }
+
+        # Scale hint labels (left/right of chart)
+        - label:
+            align: CENTER
+            x: -112
+            y: -90
+            text: "-3h"
+            text_font: font_tiny
+            text_color: 0x6E6054
+
+        - label:
+            align: CENTER
+            x: 112
+            y: -90
+            text: "NOW"
+            text_font: font_tiny
+            text_color: 0xD4A373
+
+        - label:
+            id: curve_stats_label
+            align: CENTER
+            y: 74
+            text: "Peak --  |  0°/m"
+            text_font: font_medium
+            text_color: 0xF5E6D3
+
+        - label:
+            id: curve_freshness_label
+            align: CENTER
+            y: 104
+            text: "Waiting for probe..."
+            text_font: font_tiny
+            text_color: 0x7A6C5E
+
+        - button:
+            align: CENTER
+            y: 148
+            width: 164
+            height: 46
+            radius: 23
+            on_click:
+              - script.execute: go_home_screen
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "BACK"
+                  text_font: font_small
+                  text_color: 0xF5E6D3
+
+    # ==========================================================================
+    # PAGE 3: QUICK BEDSIDE CONTROLS
+    # ==========================================================================
+    - id: page_controls
+      bg_color: 0x000000
+      bg_opa: COVER
+      widgets:
+        - label:
+            align: CENTER
+            y: -148
+            text: "CONTROLS"
+            text_font: font_small
+            text_color: 0xD4A373
+
+        - button:
+            id: btn_air_watch
+            align: CENTER
+            y: -84
+            width: 242
+            height: 50
+            radius: 25
+            on_click:
+              - switch.toggle: air_watch_mode
+            widgets:
+              - label:
+                  id: lbl_air_watch_btn
+                  align: CENTER
+                  text: "AIR WATCH: OFF"
+                  text_font: font_small
+                  text_color: 0xFFF5E8
+
+        - button:
+            id: btn_night_mode
+            align: CENTER
+            y: -20
+            width: 242
+            height: 50
+            radius: 25
+            on_click:
+              - switch.toggle: night_ember_mode
+            widgets:
+              - label:
+                  id: lbl_night_mode_btn
+                  align: CENTER
+                  text: "NIGHT EMBER: ON"
+                  text_font: font_small
+                  text_color: 0xFFF5E8
+
+        - button:
+            id: btn_snooze_ui
+            align: CENTER
+            y: 44
+            width: 242
+            height: 50
+            radius: 25
+            on_click:
+              - script.execute: snooze_alerts
+            widgets:
+              - label:
+                  id: lbl_snooze_btn
+                  align: CENTER
+                  text: "SNOOZE 15m"
+                  text_font: font_small
+                  text_color: 0xFFF5E8
+
+        - button:
+            align: CENTER
+            x: -64
+            y: 122
+            width: 118
+            height: 46
+            radius: 23
+            on_click:
+              - rtttl.play:
+                  id: stove_chime
+                  rtttl: 'ding:d=4,o=5,b=140:8g,8c6'
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "TEST DING"
+                  text_font: font_tiny
+                  text_color: 0xD4A373
+
+        - button:
+            align: CENTER
+            x: 64
+            y: 122
+            width: 118
+            height: 46
+            radius: 23
+            on_click:
+              - script.execute: go_home_screen
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "DONE"
+                  text_font: font_small
+                  text_color: 0xFFF5E8
+
+    # ==========================================================================
+    # PAGE 4: REAL-TIME PROCEDURAL FLAME VIEW (Domain-Warped Fire + Coal Bed)
+    # ==========================================================================
+    - id: page_flame
+      bg_color: 0x000000
+      bg_opa: COVER
+      widgets:
+        # 360x204 procedural fire canvas framed cleanly below stage, temp, and trend (zero overlap)
+        - canvas:
+            id: flame_canvas
+            width: 360
+            height: 204
+            transparent: false
+            align: CENTER
+            y: 104
+
+        # Subtle top burn-stage label
+        - label:
+            id: flame_stage_lbl
+            align: CENTER
+            y: -154
+            text: "WAITING"
+            text_font: font_small
+            text_color: 0xD4A373
+
+        # Soft drop-shadow behind hero digits
+        - label:
+            id: flame_temp_shadow
+            align: CENTER
+            x: 3
+            y: -81
+            text: "--"
+            text_font: font_hero
+            text_color: 0x000000
+            text_opa: 72%
+
+        # Large crisp temperature floating cleanly in the dark upper hemisphere
+        - label:
+            id: flame_temp_lbl
+            align: CENTER
+            y: -84
+            text: "--"
+            text_font: font_hero
+            text_color: 0xFFF5E8
+
+        # Clean floating trend readout above the flames (no opaque box cutting flame tips!)
+        - label:
+            id: flame_trend_lbl
+            align: CENTER
+            y: -18
+            text: "Waiting for probe..."
+            text_font: font_medium
+            text_color: 0xE2C7A8
+
+        # Full-screen invisible tap target (clean clutter-free hearth -> tap anywhere for 2x2 menu)
+        - obj:
+            width: 412
+            height: 412
+            align: CENTER
+            bg_opa: TRANSP
+            border_width: 0
+            scrollbar_mode: "OFF"
+            on_click:
+              - script.execute: handle_screen_tap
