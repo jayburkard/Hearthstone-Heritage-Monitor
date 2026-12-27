@@ -31,6 +31,8 @@ It subscribes to **any existing wood stove temperature sensor in Home Assistant*
 ---
 
 ## Project Files
+- [ESP32 case](3d_files/esp32_case/) — Print the V2 dial housing and one each of the PWR and BOOT buttons. The STEP file contains the housing.
+- [Wood stove stand](3d_files/woodstove_stand/) — Use the Heritage 3MF for all 11 pieces, or print the individual STLs with four legs, two side stones and one of each remaining part. The STEP file shows the assembly.
 - `woodstove_nightstand.yaml` — Complete, self-contained ESPHome firmware for the Waveshare 1.46" display.
 - `ha_night_ember_automation.yaml` — Ready-to-paste Home Assistant automation for automatic sunset/sunrise (or bedroom-light) Night Ember dimming.
 - `woodstove_probe.example.yaml` — Optional example ESPHome config for building a companion ESP8266 + MAX6675 K-type thermocouple flue probe.
